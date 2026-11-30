@@ -90,6 +90,9 @@ type fragmentingReader struct {
 	curFragment      *readableFragment
 	checksum         Checksum
 	err              error
+	// finished is set once the receiver was told that reading is done, so
+	// that the exchange, span and stats are finished exactly once.
+	finished bool
 }
 
 func newFragmentingReader(logger Logger, receiver fragmentReceiver) *fragmentingReader {
@@ -198,6 +201,7 @@ func (r *fragmentingReader) Close() error {
 	if len(r.curChunk) > 0 {
 		// There was more data remaining in the chunk
 		r.err = errMoreDataInArgument
+		r.abandon()
 		return r.err
 	}
 
@@ -220,6 +224,7 @@ func (r *fragmentingReader) Close() error {
 		if len(r.remainingChunks) > 0 || r.hasMoreFragments {
 			// We expect more arguments
 			r.err = errExpectedMoreArguments
+			r.abandon()
 			return r.err
 		}
 
@@ -268,6 +273,10 @@ func (r *fragmentingReader) recvAndParseNextFragment(initial bool) error {
 			// Serialized system errors are still reported (e.g. latency, trace reporting).
 			r.err = err.AsSystemError()
 			r.doneReading(r.err)
+		} else {
+			// The context ended or the exchange was shut down while waiting
+			// for the next fragment: nothing more will be read.
+			r.abandon()
 		}
 		return r.err
 	}
@@ -308,7 +317,22 @@ func (r *fragmentingReader) recvAndParseNextFragment(initial bool) error {
 	return nil
 }
 
+// abandon finishes the exchange when the reader is closed or fails before all
+// the data was read. Without it the exchange, the span and the call stats of
+// the call would never be finished, and the exchange would stay registered on
+// the connection until the connection is closed.
+func (r *fragmentingReader) abandon() {
+	r.doneReading(r.err)
+	if r.curFragment != nil {
+		r.curFragment.done()
+	}
+}
+
 func (r *fragmentingReader) doneReading(err error) {
+	if r.finished {
+		return
+	}
+	r.finished = true
 	if r.checksum != nil {
 		r.checksum.Release()
 	}
