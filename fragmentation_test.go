@@ -22,6 +22,7 @@ package tchannel
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"io/ioutil"
 	"sync"
@@ -412,4 +413,102 @@ func buffers(elements ...[][]byte) [][]byte {
 	}
 
 	return buffers
+}
+
+// countingReceiver wraps a fragmentChannel, counting how many times the reader
+// reports it is done and how many fragments were released. Once failAfter
+// fragments were received (if set), receiving fails with failErr.
+type countingReceiver struct {
+	fragmentChannel
+
+	failAfter int
+	failErr   error
+
+	received  int
+	released  int
+	doneCalls int
+	doneErr   error
+}
+
+func (c *countingReceiver) recvNextFragment(initial bool) (*readableFragment, error) {
+	if c.failErr != nil && c.received >= c.failAfter {
+		return nil, c.failErr
+	}
+	c.received++
+	f, err := c.fragmentChannel.recvNextFragment(initial)
+	if f != nil {
+		f.onDone = func() { c.released++ }
+	}
+	return f, err
+}
+
+func (c *countingReceiver) doneReading(err error) {
+	c.doneCalls++
+	c.doneErr = err
+}
+
+func newCountingReader(t *testing.T, payload string, recv *countingReceiver) *fragmentingReader {
+	recv.fragmentChannel = make(fragmentChannel, 10)
+	w := newFragmentingWriter(NullLogger, recv.fragmentChannel, ChecksumTypeCrc32.New())
+	writer, err := w.ArgWriter(true /* last */)
+	require.NoError(t, err)
+	require.NoError(t, NewArgWriter(writer, nil).Write([]byte(payload)))
+	return newFragmentingReader(NullLogger, recv)
+}
+
+func TestFragmentingReaderAbandonFinishesCall(t *testing.T) {
+	t.Run("close with unread data in chunk", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello", recv)
+		require.NoError(t, r.BeginArgument(true /* last */))
+		_, err := r.Read(make([]byte, 3))
+		require.NoError(t, err)
+
+		assert.Equal(t, errMoreDataInArgument, r.Close())
+		assert.Equal(t, 1, recv.doneCalls, "the call must be finished")
+		assert.Equal(t, errMoreDataInArgument, recv.doneErr)
+		assert.Equal(t, recv.received, recv.released, "the current fragment must be released")
+	})
+
+	t.Run("close with more fragments expected", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello world what's up", recv)
+		require.NoError(t, r.BeginArgument(true /* last */))
+		_, err := r.Read(make([]byte, 8))
+		require.NoError(t, err)
+
+		assert.Error(t, r.Close())
+		assert.Equal(t, 1, recv.doneCalls, "the call must be finished")
+		assert.Error(t, recv.doneErr)
+		assert.Equal(t, recv.received, recv.released, "the current fragment must be released")
+	})
+
+	t.Run("fragment wait fails", func(t *testing.T) {
+		recv := &countingReceiver{failAfter: 1, failErr: context.DeadlineExceeded}
+		r := newCountingReader(t, "hello world what's up", recv)
+		require.NoError(t, r.BeginArgument(true /* last */))
+
+		_, err := io.Copy(ioutil.Discard, r)
+		assert.Equal(t, context.DeadlineExceeded, err)
+		assert.Equal(t, 1, recv.doneCalls, "the call must be finished when the wait fails")
+		assert.Equal(t, context.DeadlineExceeded, recv.doneErr)
+		assert.Equal(t, recv.received, recv.released, "the current fragment must be released")
+
+		// Closing afterwards must not finish the call again.
+		_ = r.Close()
+		assert.Equal(t, 1, recv.doneCalls, "the call must be finished only once")
+	})
+
+	t.Run("full read finishes once", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello", recv)
+		require.NoError(t, r.BeginArgument(true /* last */))
+
+		b, err := ioutil.ReadAll(r)
+		require.NoError(t, err)
+		assert.Equal(t, "hello", string(b))
+		assert.NoError(t, r.Close())
+		assert.Equal(t, 1, recv.doneCalls)
+		assert.NoError(t, recv.doneErr)
+	})
 }
