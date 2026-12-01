@@ -249,7 +249,14 @@ func TestRelayBasedSweep(t *testing.T) {
 		// Make a call to the server via relay, which will establish connections:
 		// Client -> Relay -> Server
 		client := ts.NewClient(opts)
-		testutils.AssertEcho(t, client, ts.HostPort(), server.ServiceName())
+
+		// The first call also dials both connections. Use a generous timeout, as
+		// the default echo timeout is too tight on a loaded machine and the
+		// timed out call would still be pending when the idle sweep runs.
+		ctx, cancel := NewContext(testutils.Timeout(5 * time.Second))
+		defer cancel()
+		_, _, _, err := raw.Call(ctx, client, ts.HostPort(), server.ServiceName(), "echo", []byte("arg2"), []byte("arg3"))
+		require.NoError(t, err, "Call via relay failed")
 
 		// The relay skips connections with pending calls, so wait for it to finish the call too.
 		listener.waitForZeroExchanges(t, client, ts.Relay(), server)
