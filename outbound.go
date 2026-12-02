@@ -119,6 +119,7 @@ func (c *Connection) beginCall(ctx context.Context, serviceName, methodName stri
 	// loop has moved on and recycled the original request state. It is stored in the
 	// response, so it does not need an allocation of its own.
 	if rs := callOptions.RequestState; rs != nil {
+		// Snapshot the state of this attempt, see OutboundCallResponse.requestState.
 		response.requestStateCopy = *rs
 		response.requestState = &response.requestStateCopy
 	}
@@ -273,6 +274,15 @@ type OutboundCallResponse struct {
 	callRes callRes
 
 	// requestState is nil, or points to requestStateCopy.
+	//
+	// The response keeps its own copy of the caller's RequestState because finish may run long
+	// after the caller is done with it: for a response that is never read, finish runs when the
+	// call's context ends. By then RunWithRetry may have changed the caller's state for the next
+	// attempt (Attempt++), or returned it to its sync.Pool for another call. Reading the shared
+	// pointer from finish would then race with those writes and record the wrong attempt, start
+	// time and retry counters. finish only reads Attempt, Start and retryOpts, so a shallow copy
+	// is enough (SelectedPeers, the only shared map, is never read). The copy lives in the
+	// response struct instead of on the heap to avoid an allocation per call.
 	requestState     *RequestState
 	requestStateCopy RequestState
 	// startedAt is the time at which the outbound call was started.
