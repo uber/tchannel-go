@@ -532,35 +532,48 @@ func TestFragmentingReaderCorruptFramesFinishCall(t *testing.T) {
 
 	tests := []struct {
 		msg     string
-		mutate  func(i int, frame []byte)
+		mutate  func(i int, frame []byte) []byte
 		wantErr error
 	}{
 		{
 			msg: "checksum mismatch in second fragment",
-			mutate: func(i int, frame []byte) {
+			mutate: func(i int, frame []byte) []byte {
 				if i == 1 {
 					frame[2], frame[3], frame[4], frame[5] = 0x01, 0x02, 0x03, 0x04
 				}
+				return frame
 			},
 			wantErr: errMismatchedChecksums,
 		},
 		{
 			msg: "checksum type changes in second fragment",
-			mutate: func(i int, frame []byte) {
+			mutate: func(i int, frame []byte) []byte {
 				if i == 1 {
 					frame[1] = byte(ChecksumTypeNone)
 				}
+				return frame
 			},
 			wantErr: errMismatchedChecksumTypes,
 		},
 		{
 			msg: "chunk size exceeds the fragment",
-			mutate: func(i int, frame []byte) {
+			mutate: func(i int, frame []byte) []byte {
 				if i == 0 {
 					frame[6], frame[7] = 0xff, 0xff
 				}
+				return frame
 			},
 			wantErr: errChunkExceedsFragmentSize,
+		},
+		{
+			msg: "trailing byte too short for a chunk size",
+			mutate: func(i int, frame []byte) []byte {
+				if i == 0 {
+					return append(frame, 0x01)
+				}
+				return frame
+			},
+			wantErr: typed.ErrEOF,
 		},
 	}
 
@@ -575,12 +588,15 @@ func TestFragmentingReaderCorruptFramesFinishCall(t *testing.T) {
 
 			// Intercept the fragments and corrupt them.
 			frames := make(fragmentChannel, 10)
+			numFragments := 0
 			for i := 0; len(recv.fragmentChannel) > 0; i++ {
 				frame := <-recv.fragmentChannel
-				tt.mutate(i, frame)
-				frames <- frame
+				frames <- tt.mutate(i, frame)
+				numFragments++
 			}
 			recv.fragmentChannel = frames
+			// The mutations target the first and second fragments.
+			require.GreaterOrEqual(t, numFragments, 2, "the payload must be split into several fragments")
 
 			r := newFragmentingReader(NullLogger, recv)
 			reader, err := r.ArgReader(true /* last */)
@@ -593,4 +609,15 @@ func TestFragmentingReaderCorruptFramesFinishCall(t *testing.T) {
 			assert.Equal(t, recv.received, recv.released, "the current fragment must be released")
 		})
 	}
+}
+
+func TestFragmentingReaderDoneReadingIsIdempotent(t *testing.T) {
+	recv := &countingReceiver{}
+	r := newCountingReader(t, "hello", recv)
+
+	r.doneReading(nil)
+	r.doneReading(errMoreDataInArgument)
+
+	assert.Equal(t, 1, recv.doneCalls, "the receiver must be told only once")
+	assert.NoError(t, recv.doneErr, "the first result wins")
 }

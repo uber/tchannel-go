@@ -315,6 +315,11 @@ func (r *fragmentingReader) recvAndParseNextFragment(initial bool) error {
 // the data was read. Without it the exchange, the span and the call stats of
 // the call would never be finished, and the exchange would stay registered on
 // the connection until the connection is closed.
+//
+// It is not used for a serialized system error from the peer: that path calls
+// doneReading directly, as the call is reported with that error. Releasing the
+// current fragment is safe even if it was already released, as
+// readableFragment.done is idempotent.
 func (r *fragmentingReader) abandon() {
 	r.doneReading(r.err)
 	if r.curFragment != nil {
