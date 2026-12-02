@@ -146,6 +146,10 @@ func (c *Connection) outboundCtxCancel() {
 // handleCallRes handles an incoming call req message, forwarding the
 // frame to the response channel waiting for it
 func (c *Connection) handleCallRes(frame *Frame) bool {
+	if c.dropFrameWithoutOutboundExchange(frame) {
+		return true
+	}
+
 	if err := c.outbound.forwardPeerFrame(frame); err != nil {
 		return true
 	}
@@ -155,10 +159,34 @@ func (c *Connection) handleCallRes(frame *Frame) bool {
 // handleCallResContinue handles an incoming call res continue message,
 // forwarding the frame to the response channel waiting for it
 func (c *Connection) handleCallResContinue(frame *Frame) bool {
+	if c.dropFrameWithoutOutboundExchange(frame) {
+		return true
+	}
+
 	if err := c.outbound.forwardPeerFrame(frame); err != nil {
 		return true
 	}
 	return false
+}
+
+// dropFrameWithoutOutboundExchange returns true if there is no outbound exchange for the response
+// frame, in which case the caller should release it. This happens when the caller abandoned the
+// call (the exchange is removed when its response reader is closed early or fails) or the call
+// timed out, while the peer keeps sending the response. The peer can send many such frames, so
+// they are dropped at debug level, and returned to the frame pool, instead of being logged at info
+// level by forwardPeerFrame, which leaves the frame to the garbage collector.
+func (c *Connection) dropFrameWithoutOutboundExchange(frame *Frame) bool {
+	c.outbound.RLock()
+	_, ok := c.outbound.exchanges[frame.Header.ID]
+	c.outbound.RUnlock()
+	if ok {
+		return false
+	}
+
+	if c.log.Enabled(LogLevelDebug) {
+		c.log.Debugf("Dropping %s of a call without an exchange", frame.Header)
+	}
+	return true
 }
 
 // An OutboundCall is an active call to a remote peer.  A client makes a call
