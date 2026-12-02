@@ -16,17 +16,6 @@ Changelog
 
  * Add an opt-in InboundAdmission hook to reject inbound calls early (#937)
 
-## [Unreleased]
-### Fixed
-
- * Finish outbound calls whose response reader is closed early or fails: the
-   exchange, tracing span and call stats are now released instead of leaking
-   until the connection closes. Abandoned and failed outbound calls now record
-   `outbound.calls.latency` and finish their span (marked as failed), but no
-   outcome counter, so `outbound.calls.send` can exceed the sum of the outcome
-   counters. Frames the peer keeps sending for the released exchange are
-   dropped and logged at Info ("Received frame for unknown message exchange").
-
 ## [1.34.6] - 2025-01-07
 ### Fixed
 
