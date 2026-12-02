@@ -90,6 +90,9 @@ type fragmentingReader struct {
 	curFragment      *readableFragment
 	checksum         Checksum
 	err              error
+	// finished is set once the receiver was told that reading is done, so
+	// that the exchange, span and stats are finished exactly once.
+	finished bool
 }
 
 func newFragmentingReader(logger Logger, receiver fragmentReceiver) *fragmentingReader {
@@ -197,8 +200,7 @@ func (r *fragmentingReader) Close() error {
 
 	if len(r.curChunk) > 0 {
 		// There was more data remaining in the chunk
-		r.err = errMoreDataInArgument
-		return r.err
+		return r.fail(errMoreDataInArgument)
 	}
 
 	// Several possibilities here:
@@ -219,8 +221,7 @@ func (r *fragmentingReader) Close() error {
 	if last {
 		if len(r.remainingChunks) > 0 || r.hasMoreFragments {
 			// We expect more arguments
-			r.err = errExpectedMoreArguments
-			return r.err
+			return r.fail(errExpectedMoreArguments)
 		}
 
 		r.doneReading(nil)
@@ -241,8 +242,7 @@ func (r *fragmentingReader) Close() error {
 
 	// If there are no more chunks in this fragment, and no more fragments, we have an issue
 	if !r.hasMoreFragments {
-		r.err = errNoMoreFragments
-		return r.err
+		return r.fail(errNoMoreFragments)
 	}
 
 	// There are no more chunks in this fragments, but more fragments - get the next fragment
@@ -268,6 +268,10 @@ func (r *fragmentingReader) recvAndParseNextFragment(initial bool) error {
 			// Serialized system errors are still reported (e.g. latency, trace reporting).
 			r.err = err.AsSystemError()
 			r.doneReading(r.err)
+		} else {
+			// The context ended or the exchange was shut down while waiting
+			// for the next fragment: nothing more will be read.
+			r.abandon()
 		}
 		return r.err
 	}
@@ -276,7 +280,7 @@ func (r *fragmentingReader) recvAndParseNextFragment(initial bool) error {
 	if r.checksum == nil {
 		r.checksum = r.curFragment.checksumType.New()
 	} else if r.checksum.TypeCode() != r.curFragment.checksumType {
-		return errMismatchedChecksumTypes
+		return r.fail(errMismatchedChecksumTypes)
 	}
 
 	// Split fragment into underlying chunks
@@ -285,22 +289,21 @@ func (r *fragmentingReader) recvAndParseNextFragment(initial bool) error {
 	for r.curFragment.contents.BytesRemaining() > 0 && r.curFragment.contents.Err() == nil {
 		chunkSize := r.curFragment.contents.ReadUint16()
 		if chunkSize > uint16(r.curFragment.contents.BytesRemaining()) {
-			return errChunkExceedsFragmentSize
+			return r.fail(errChunkExceedsFragmentSize)
 		}
 		chunkData := r.curFragment.contents.ReadBytes(int(chunkSize))
 		r.remainingChunks = append(r.remainingChunks, chunkData)
 		r.checksum.Add(chunkData)
 	}
 
-	if r.curFragment.contents.Err() != nil {
-		return r.curFragment.contents.Err()
+	if err := r.curFragment.contents.Err(); err != nil {
+		return r.fail(err)
 	}
 
 	// Validate checksums
 	localChecksum := r.checksum.Sum()
 	if bytes.Compare(r.curFragment.checksum, localChecksum) != 0 {
-		r.err = errMismatchedChecksums
-		return r.err
+		return r.fail(errMismatchedChecksums)
 	}
 
 	// Pull out the first chunk to act as the current chunk
@@ -308,7 +311,38 @@ func (r *fragmentingReader) recvAndParseNextFragment(initial bool) error {
 	return nil
 }
 
+// abandon finishes the exchange when the reader is closed or fails before all
+// the data was read. Without it the exchange, the span and the call stats of
+// the call would never be finished, and the exchange would stay registered on
+// the connection until the connection is closed.
+//
+// It is not used for a serialized system error from the peer: that path calls
+// doneReading directly, as the call is reported with that error. Releasing the
+// current fragment is safe even if it was already released, as
+// readableFragment.done is idempotent.
+func (r *fragmentingReader) abandon() {
+	r.doneReading(r.err)
+	if r.curFragment != nil {
+		r.curFragment.done()
+	}
+	// The chunks alias the released fragment, so drop them.
+	r.curChunk = nil
+	r.remainingChunks = nil
+}
+
+// fail records err as the reader's error and finishes the call, as nothing
+// more will be read after a failure.
+func (r *fragmentingReader) fail(err error) error {
+	r.err = err
+	r.abandon()
+	return err
+}
+
 func (r *fragmentingReader) doneReading(err error) {
+	if r.finished {
+		return
+	}
+	r.finished = true
 	if r.checksum != nil {
 		r.checksum.Release()
 	}
