@@ -21,6 +21,7 @@
 package tchannel
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -28,7 +29,7 @@ import (
 
 	"github.com/opentracing/opentracing-go"
 	"github.com/opentracing/opentracing-go/ext"
-	"golang.org/x/net/context"
+	"go.uber.org/atomic"
 )
 
 // maxMethodSize is the maximum size of arg1.
@@ -114,7 +115,9 @@ func (c *Connection) beginCall(ctx context.Context, serviceName, methodName stri
 	response := new(OutboundCallResponse)
 	response.startedAt = now
 	response.timeNow = c.timeNow
-	response.requestState = callOptions.RequestState
+	// A copy, as the response may be finished when its context ends, after the retry
+	// loop has moved on and recycled the original request state.
+	response.requestState = copyRequestState(callOptions.RequestState)
 	response.mex = mex
 	response.log = c.log.WithFields(LogField{"Out-Response", requestID})
 	response.span = c.startOutboundSpan(ctx, serviceName, methodName, call, now)
@@ -134,7 +137,23 @@ func (c *Connection) beginCall(ctx context.Context, serviceName, methodName stri
 	if err := call.writeMethod([]byte(methodName)); err != nil {
 		return nil, err
 	}
+
+	// A caller may drop the response without reading or closing it, which would leave the
+	// exchange registered until the connection closes and the span and stats unfinished.
+	// Finish the call when its context ends, unless the response finished it before. The
+	// registration is cheap, and the func only runs if the call is still unfinished then.
+	response.stopCtxWatch = context.AfterFunc(ctx, func() {
+		response.finish(GetContextError(ctx.Err()))
+	})
 	return call, nil
+}
+
+func copyRequestState(rs *RequestState) *RequestState {
+	if rs == nil {
+		return nil
+	}
+	rsCopy := *rs
+	return &rsCopy
 }
 
 func (c *Connection) outboundCtxCancel() {
@@ -264,6 +283,13 @@ type OutboundCallResponse struct {
 	span            opentracing.Span
 	statsReporter   StatsReporter
 	commonStatsTags map[string]string
+
+	// stopCtxWatch stops finishing the call when the context ends. It is set before the call
+	// is returned to the caller, so the reader can use it without synchronization.
+	stopCtxWatch func() bool
+	// finished is set once the call is finished by either the reader or the end of the
+	// context, so the span, stats and exchange are finished exactly once.
+	finished atomic.Bool
 }
 
 // ApplicationError returns true if the call resulted in an application level error
@@ -352,6 +378,21 @@ func cloneTags(tags map[string]string) map[string]string {
 // doneReading shuts down the message exchange for this call.
 // For outgoing calls, the last message is reading the call response.
 func (response *OutboundCallResponse) doneReading(unexpected error) {
+	if response.stopCtxWatch != nil {
+		response.stopCtxWatch()
+	}
+	response.finish(unexpected)
+}
+
+// finish finishes the call: its span, stats and exchange. It runs once, either when the reader is
+// done or, for a response that is never read to the end nor closed, when the context ends (on
+// another goroutine, hence with a non-nil unexpected error and without any use of the
+// response's reader state).
+func (response *OutboundCallResponse) finish(unexpected error) {
+	if !response.finished.CAS(false, true) {
+		return
+	}
+
 	now := response.timeNow()
 
 	isSuccess := unexpected == nil && !response.ApplicationError()

@@ -36,13 +36,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// timerCounter counts the timers recorded per metric name.
+// timerCounter counts the timers and counters recorded per metric name.
 type timerCounter struct {
-	mu     sync.Mutex
-	timers map[string]int
+	mu       sync.Mutex
+	timers   map[string]int
+	counters map[string]int64
 }
 
-func (c *timerCounter) IncCounter(string, map[string]string, int64)  {}
+func (c *timerCounter) IncCounter(name string, _ map[string]string, value int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.counters == nil {
+		c.counters = make(map[string]int64)
+	}
+	c.counters[name] += value
+}
+
+func (c *timerCounter) counter(name string) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counters[name]
+}
+
 func (c *timerCounter) UpdateGauge(string, map[string]string, int64) {}
 
 func (c *timerCounter) RecordTimer(name string, _ map[string]string, _ time.Duration) {
@@ -160,4 +175,90 @@ func streamLargeResponse(call *InboundCall, chunks, chunkSize int) error {
 		}
 	}
 	return w.Close()
+}
+
+// TestUnreadResponseFinishedWhenContextEnds drops the response of a call without reading or
+// closing it. The call must be finished (exchange released, latency recorded) when its context ends,
+// and not before, or the exchange would stay registered until the connection closes.
+func TestUnreadResponseFinishedWhenContextEnds(t *testing.T) {
+	stats := &timerCounter{}
+	opts := testutils.NewOpts().NoRelay()
+	testutils.WithTestServer(t, opts, func(t testing.TB, ts *testutils.TestServer) {
+		testutils.RegisterEcho(ts.Server(), nil)
+		client := ts.NewClient(testutils.NewOpts().SetStatsReporter(stats))
+
+		ctx, cancel := NewContext(testutils.Timeout(300 * time.Millisecond))
+		defer cancel()
+		call, err := client.BeginCall(ctx, ts.HostPort(), ts.ServiceName(), "echo", nil)
+		require.NoError(t, err)
+		require.NoError(t, NewArgWriter(call.Arg2Writer()).Write([]byte("arg2")))
+		require.NoError(t, NewArgWriter(call.Arg3Writer()).Write([]byte("arg3")))
+		// The response is dropped here: it is never read nor closed.
+
+		assert.Equal(t, 1, outboundExchangeCount(client), "the call is in flight")
+		assert.Zero(t, stats.count("outbound.calls.latency"), "the call is not finished before its context ends")
+
+		<-ctx.Done()
+		require.Eventually(t, func() bool { return outboundExchangeCount(client) == 0 },
+			5*time.Second, 10*time.Millisecond, "the exchange of an unread response must be released")
+		assert.Equal(t, 1, stats.count("outbound.calls.latency"), "the latency of the dropped call must be recorded")
+	})
+}
+
+// TestFinishedCallNotFinishedAgainWhenContextEnds makes sure that a call finished by its reader is
+// not finished a second time when its context ends later.
+func TestFinishedCallNotFinishedAgainWhenContextEnds(t *testing.T) {
+	stats := &timerCounter{}
+	opts := testutils.NewOpts().NoRelay()
+	testutils.WithTestServer(t, opts, func(t testing.TB, ts *testutils.TestServer) {
+		testutils.RegisterEcho(ts.Server(), nil)
+		client := ts.NewClient(testutils.NewOpts().SetStatsReporter(stats))
+
+		ctx, cancel := NewContext(testutils.Timeout(200 * time.Millisecond))
+		defer cancel()
+		_, _, _, err := raw.Call(ctx, client, ts.HostPort(), ts.ServiceName(), "echo", []byte("arg2"), []byte("arg3"))
+		require.NoError(t, err)
+		assert.Equal(t, 1, stats.count("outbound.calls.latency"))
+
+		<-ctx.Done()
+		time.Sleep(testutils.Timeout(50 * time.Millisecond)) // Let a stray callback of the ended context run.
+		assert.Equal(t, 1, stats.count("outbound.calls.latency"), "the call must be finished only once")
+	})
+}
+
+// TestUnreadResponseUsesOwnRequestState drops the response in a retry loop and then changes the
+// request state, as the loop does for the next attempt and when it recycles the state. The call
+// is finished later, when its context ends, and must not see those changes.
+func TestUnreadResponseUsesOwnRequestState(t *testing.T) {
+	stats := &timerCounter{}
+	opts := testutils.NewOpts().NoRelay()
+	testutils.WithTestServer(t, opts, func(t testing.TB, ts *testutils.TestServer) {
+		testutils.RegisterEcho(ts.Server(), nil)
+		client := ts.NewClient(testutils.NewOpts().SetStatsReporter(stats))
+
+		ctx, cancel := NewContext(testutils.Timeout(300 * time.Millisecond))
+		defer cancel()
+		err := client.RunWithRetry(ctx, func(ctx context.Context, rs *RequestState) error {
+			call, err := client.BeginCall(ctx, ts.HostPort(), ts.ServiceName(), "echo", &CallOptions{RequestState: rs})
+			if err != nil {
+				return err
+			}
+			if err := NewArgWriter(call.Arg2Writer()).Write([]byte("arg2")); err != nil {
+				return err
+			}
+			if err := NewArgWriter(call.Arg3Writer()).Write([]byte("arg3")); err != nil {
+				return err
+			}
+			// The response is dropped. Pretend that this was a later attempt.
+			rs.Attempt = 5
+			return nil
+		})
+		require.NoError(t, err)
+
+		<-ctx.Done()
+		require.Eventually(t, func() bool { return outboundExchangeCount(client) == 0 },
+			5*time.Second, 10*time.Millisecond, "the exchange of the dropped call must be released")
+		assert.Equal(t, 1, stats.count("outbound.calls.latency"))
+		assert.Zero(t, stats.counter("outbound.calls.retries"), "the call must use the request state of its own attempt")
+	})
 }
