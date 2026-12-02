@@ -116,8 +116,12 @@ func (c *Connection) beginCall(ctx context.Context, serviceName, methodName stri
 	response.startedAt = now
 	response.timeNow = c.timeNow
 	// A copy, as the response may be finished when its context ends, after the retry
-	// loop has moved on and recycled the original request state.
-	response.requestState = copyRequestState(callOptions.RequestState)
+	// loop has moved on and recycled the original request state. It is stored in the
+	// response, so it does not need an allocation of its own.
+	if rs := callOptions.RequestState; rs != nil {
+		response.requestStateCopy = *rs
+		response.requestState = &response.requestStateCopy
+	}
 	response.mex = mex
 	response.log = c.log.WithFields(LogField{"Out-Response", requestID})
 	response.span = c.startOutboundSpan(ctx, serviceName, methodName, call, now)
@@ -146,14 +150,6 @@ func (c *Connection) beginCall(ctx context.Context, serviceName, methodName stri
 		response.finish(GetContextError(ctx.Err()))
 	})
 	return call, nil
-}
-
-func copyRequestState(rs *RequestState) *RequestState {
-	if rs == nil {
-		return nil
-	}
-	rsCopy := *rs
-	return &rsCopy
 }
 
 func (c *Connection) outboundCtxCancel() {
@@ -276,7 +272,9 @@ type OutboundCallResponse struct {
 
 	callRes callRes
 
-	requestState *RequestState
+	// requestState is nil, or points to requestStateCopy.
+	requestState     *RequestState
+	requestStateCopy RequestState
 	// startedAt is the time at which the outbound call was started.
 	startedAt       time.Time
 	timeNow         func() time.Time

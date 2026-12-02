@@ -262,3 +262,33 @@ func TestUnreadResponseUsesOwnRequestState(t *testing.T) {
 		assert.Zero(t, stats.counter("outbound.calls.retries"), "the call must use the request state of its own attempt")
 	})
 }
+
+// TestContextEndsWhileWritingRequest lets the deadline pass in the middle of writing the request.
+// The writer must fail with a timeout, whichever of the writer and the context callback finishes the
+// exchange first, and the call must be finished exactly once.
+func TestContextEndsWhileWritingRequest(t *testing.T) {
+	stats := &timerCounter{}
+	opts := testutils.NewOpts().NoRelay()
+	testutils.WithTestServer(t, opts, func(t testing.TB, ts *testutils.TestServer) {
+		testutils.RegisterEcho(ts.Server(), nil)
+		client := ts.NewClient(testutils.NewOpts().SetStatsReporter(stats))
+
+		ctx, cancel := NewContext(testutils.Timeout(200 * time.Millisecond))
+		defer cancel()
+		call, err := client.BeginCall(ctx, ts.HostPort(), ts.ServiceName(), "echo", nil)
+		require.NoError(t, err)
+		require.NoError(t, NewArgWriter(call.Arg2Writer()).Write([]byte("arg2")))
+
+		<-ctx.Done()
+		// Give the context callback the chance to finish the call first.
+		time.Sleep(testutils.Timeout(50 * time.Millisecond))
+
+		err = NewArgWriter(call.Arg3Writer()).Write([]byte("arg3"))
+		require.Error(t, err)
+		assert.Equal(t, ErrCodeTimeout, GetSystemErrorCode(err), "the write must fail with a timeout")
+
+		require.Eventually(t, func() bool { return outboundExchangeCount(client) == 0 },
+			5*time.Second, 10*time.Millisecond, "the exchange must be released")
+		assert.Equal(t, 1, stats.count("outbound.calls.latency"), "the call must be finished exactly once")
+	})
+}
