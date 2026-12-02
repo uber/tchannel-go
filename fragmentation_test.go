@@ -477,9 +477,23 @@ func TestFragmentingReaderAbandonFinishesCall(t *testing.T) {
 		_, err := r.Read(make([]byte, 8))
 		require.NoError(t, err)
 
-		assert.Error(t, r.Close())
+		assert.Equal(t, errExpectedMoreArguments, r.Close())
 		assert.Equal(t, 1, recv.doneCalls, "the call must be finished")
-		assert.Error(t, recv.doneErr)
+		assert.Equal(t, errExpectedMoreArguments, recv.doneErr)
+		assert.Equal(t, recv.received, recv.released, "the current fragment must be released")
+	})
+
+	t.Run("close of a non-last argument with no more fragments", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello", recv)
+		require.NoError(t, r.BeginArgument(false /* last */))
+		b := make([]byte, 5)
+		_, err := io.ReadFull(r, b)
+		require.NoError(t, err)
+
+		assert.Equal(t, errNoMoreFragments, r.Close())
+		assert.Equal(t, 1, recv.doneCalls, "the call must be finished")
+		assert.Equal(t, errNoMoreFragments, recv.doneErr)
 		assert.Equal(t, recv.received, recv.released, "the current fragment must be released")
 	})
 
@@ -511,4 +525,72 @@ func TestFragmentingReaderAbandonFinishesCall(t *testing.T) {
 		assert.Equal(t, 1, recv.doneCalls)
 		assert.NoError(t, recv.doneErr)
 	})
+}
+
+func TestFragmentingReaderCorruptFramesFinishCall(t *testing.T) {
+	const payload = "hello world this is two"
+
+	tests := []struct {
+		msg     string
+		mutate  func(i int, frame []byte)
+		wantErr error
+	}{
+		{
+			msg: "checksum mismatch in second fragment",
+			mutate: func(i int, frame []byte) {
+				if i == 1 {
+					frame[2], frame[3], frame[4], frame[5] = 0x01, 0x02, 0x03, 0x04
+				}
+			},
+			wantErr: errMismatchedChecksums,
+		},
+		{
+			msg: "checksum type changes in second fragment",
+			mutate: func(i int, frame []byte) {
+				if i == 1 {
+					frame[1] = byte(ChecksumTypeNone)
+				}
+			},
+			wantErr: errMismatchedChecksumTypes,
+		},
+		{
+			msg: "chunk size exceeds the fragment",
+			mutate: func(i int, frame []byte) {
+				if i == 0 {
+					frame[6], frame[7] = 0xff, 0xff
+				}
+			},
+			wantErr: errChunkExceedsFragmentSize,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.msg, func(t *testing.T) {
+			recv := &countingReceiver{}
+			recv.fragmentChannel = make(fragmentChannel, 10)
+			w := newFragmentingWriter(NullLogger, recv.fragmentChannel, ChecksumTypeCrc32.New())
+			writer, err := w.ArgWriter(true /* last */)
+			require.NoError(t, err)
+			require.NoError(t, NewArgWriter(writer, nil).Write([]byte(payload)))
+
+			// Intercept the fragments and corrupt them.
+			frames := make(fragmentChannel, 10)
+			for i := 0; len(recv.fragmentChannel) > 0; i++ {
+				frame := <-recv.fragmentChannel
+				tt.mutate(i, frame)
+				frames <- frame
+			}
+			recv.fragmentChannel = frames
+
+			r := newFragmentingReader(NullLogger, recv)
+			reader, err := r.ArgReader(true /* last */)
+			if err == nil {
+				_, err = io.Copy(ioutil.Discard, reader)
+			}
+			assert.Equal(t, tt.wantErr, err)
+			assert.Equal(t, 1, recv.doneCalls, "the call must be finished on a corrupt frame")
+			assert.Equal(t, tt.wantErr, recv.doneErr)
+			assert.Equal(t, recv.received, recv.released, "the current fragment must be released")
+		})
+	}
 }

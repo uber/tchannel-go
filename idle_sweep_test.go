@@ -255,8 +255,11 @@ func TestRelayBasedSweep(t *testing.T) {
 		// timed out call would still be pending when the idle sweep runs.
 		ctx, cancel := NewContext(testutils.Timeout(5 * time.Second))
 		defer cancel()
-		_, _, _, err := raw.Call(ctx, client, ts.HostPort(), server.ServiceName(), "echo", []byte("arg2"), []byte("arg3"))
+		sentArg2, sentArg3 := testutils.RandBytes(1000), testutils.RandBytes(1000)
+		arg2, arg3, _, err := raw.Call(ctx, client, ts.HostPort(), server.ServiceName(), "echo", sentArg2, sentArg3)
 		require.NoError(t, err, "Call via relay failed")
+		assert.Equal(t, sentArg2, arg2, "Arg2 mismatch")
+		assert.Equal(t, sentArg3, arg3, "Arg3 mismatch")
 
 		// The relay skips connections with pending calls, so wait for it to finish the call too.
 		listener.waitForZeroExchanges(t, client, ts.Relay(), server)
