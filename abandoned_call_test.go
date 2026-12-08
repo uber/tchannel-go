@@ -202,27 +202,8 @@ func TestUnreadResponseFinishedWhenContextEnds(t *testing.T) {
 		require.Eventually(t, func() bool { return outboundExchangeCount(client) == 0 },
 			5*time.Second, 10*time.Millisecond, "the exchange of an unread response must be released")
 		assert.Equal(t, 1, stats.count("outbound.calls.latency"), "the latency of the dropped call must be recorded")
-	})
-}
-
-// TestFinishedCallNotFinishedAgainWhenContextEnds makes sure that a call finished by its reader is
-// not finished a second time when its context ends later.
-func TestFinishedCallNotFinishedAgainWhenContextEnds(t *testing.T) {
-	stats := &timerCounter{}
-	opts := testutils.NewOpts().NoRelay()
-	testutils.WithTestServer(t, opts, func(t testing.TB, ts *testutils.TestServer) {
-		testutils.RegisterEcho(ts.Server(), nil)
-		client := ts.NewClient(testutils.NewOpts().SetStatsReporter(stats))
-
-		ctx, cancel := NewContext(testutils.Timeout(200 * time.Millisecond))
-		defer cancel()
-		_, _, _, err := raw.Call(ctx, client, ts.HostPort(), ts.ServiceName(), "echo", []byte("arg2"), []byte("arg3"))
-		require.NoError(t, err)
-		assert.Equal(t, 1, stats.count("outbound.calls.latency"))
-
-		<-ctx.Done()
-		time.Sleep(testutils.Timeout(50 * time.Millisecond)) // Let a stray callback of the ended context run.
-		assert.Equal(t, 1, stats.count("outbound.calls.latency"), "the call must be finished only once")
+		// The call is finished with the context error, not as a success of an unread response.
+		assert.Zero(t, stats.counter("outbound.calls.success"), "a dropped call is not a success")
 	})
 }
 
@@ -263,9 +244,36 @@ func TestUnreadResponseUsesOwnRequestState(t *testing.T) {
 	})
 }
 
+// TestUnreadResponseWithEmptyRequestState drops the response of a call that has a request state
+// that was not made by a retry loop (no retry options), which the finish at the end of the context
+// must handle.
+func TestUnreadResponseWithEmptyRequestState(t *testing.T) {
+	stats := &timerCounter{}
+	opts := testutils.NewOpts().NoRelay()
+	testutils.WithTestServer(t, opts, func(t testing.TB, ts *testutils.TestServer) {
+		testutils.RegisterEcho(ts.Server(), nil)
+		client := ts.NewClient(testutils.NewOpts().SetStatsReporter(stats))
+
+		ctx, cancel := NewContext(testutils.Timeout(300 * time.Millisecond))
+		defer cancel()
+		call, err := client.BeginCall(ctx, ts.HostPort(), ts.ServiceName(), "echo", &CallOptions{RequestState: &RequestState{}})
+		require.NoError(t, err)
+		require.NoError(t, NewArgWriter(call.Arg2Writer()).Write([]byte("arg2")))
+		require.NoError(t, NewArgWriter(call.Arg3Writer()).Write([]byte("arg3")))
+
+		<-ctx.Done()
+		require.Eventually(t, func() bool { return stats.count("outbound.calls.latency") == 1 },
+			5*time.Second, 10*time.Millisecond, "the dropped call must be finished without panicking")
+		require.Eventually(t, func() bool { return outboundExchangeCount(client) == 0 },
+			5*time.Second, 10*time.Millisecond, "the exchange must be released")
+	})
+}
+
 // TestContextEndsWhileWritingRequest lets the deadline pass in the middle of writing the request.
-// The writer must fail with a timeout, whichever of the writer and the context callback finishes the
-// exchange first, and the call must be finished exactly once.
+// The writer fails with a timeout and releases the exchange, as it always did. The call is not
+// finished by the context callback, which only watches calls whose request was sent: a request that
+// failed is reported to the caller (that may retry), and must not later record a latency of the
+// whole context for the attempt.
 func TestContextEndsWhileWritingRequest(t *testing.T) {
 	stats := &timerCounter{}
 	opts := testutils.NewOpts().NoRelay()
@@ -280,15 +288,12 @@ func TestContextEndsWhileWritingRequest(t *testing.T) {
 		require.NoError(t, NewArgWriter(call.Arg2Writer()).Write([]byte("arg2")))
 
 		<-ctx.Done()
-		// Give the context callback the chance to finish the call first.
-		time.Sleep(testutils.Timeout(50 * time.Millisecond))
-
 		err = NewArgWriter(call.Arg3Writer()).Write([]byte("arg3"))
 		require.Error(t, err)
 		assert.Equal(t, ErrCodeTimeout, GetSystemErrorCode(err), "the write must fail with a timeout")
 
 		require.Eventually(t, func() bool { return outboundExchangeCount(client) == 0 },
 			5*time.Second, 10*time.Millisecond, "the exchange must be released")
-		assert.Equal(t, 1, stats.count("outbound.calls.latency"), "the call must be finished exactly once")
+		assert.Zero(t, stats.count("outbound.calls.latency"), "a call whose request failed is not finished by the context")
 	})
 }

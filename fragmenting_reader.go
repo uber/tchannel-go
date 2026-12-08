@@ -119,11 +119,9 @@ func (r *fragmentingReader) BeginArgument(last bool) error {
 
 	switch {
 	case r.state.isReadingArgument():
-		r.err = errAlreadyReadingArgument
-		return r.err
+		return r.fail(errAlreadyReadingArgument)
 	case r.state == fragmentingReadComplete:
-		r.err = errComplete
-		return r.err
+		return r.fail(errComplete)
 	}
 
 	// We're guaranteed that either this is the first argument (in which
@@ -148,8 +146,7 @@ func (r *fragmentingReader) Read(b []byte) (int, error) {
 	}
 
 	if !r.state.isReadingArgument() {
-		r.err = errNotReadingArgument
-		return 0, r.err
+		return 0, r.fail(errNotReadingArgument)
 	}
 
 	totalRead := 0
@@ -194,8 +191,7 @@ func (r *fragmentingReader) Close() error {
 	}
 
 	if !r.state.isReadingArgument() {
-		r.err = errNotReadingArgument
-		return r.err
+		return r.fail(errNotReadingArgument)
 	}
 
 	if len(r.curChunk) > 0 {

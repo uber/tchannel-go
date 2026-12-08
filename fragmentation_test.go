@@ -621,3 +621,44 @@ func TestFragmentingReaderDoneReadingIsIdempotent(t *testing.T) {
 	assert.Equal(t, 1, recv.doneCalls, "the receiver must be told only once")
 	assert.NoError(t, recv.doneErr, "the first result wins")
 }
+
+// TestFragmentingReaderMisuseFinishesCall makes sure that a reader that fails because it was used
+// wrongly finishes the call, as it is not usable afterwards.
+func TestFragmentingReaderMisuseFinishesCall(t *testing.T) {
+	t.Run("begin an argument while reading one", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello", recv)
+		require.NoError(t, r.BeginArgument(true /* last */))
+		assert.Equal(t, errAlreadyReadingArgument, r.BeginArgument(true /* last */))
+		assert.Equal(t, 1, recv.doneCalls)
+		assert.Equal(t, recv.received, recv.released)
+	})
+
+	t.Run("begin an argument of a complete reader", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello", recv)
+		require.NoError(t, r.BeginArgument(true /* last */))
+		_, err := io.ReadFull(r, make([]byte, 5))
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+		require.Equal(t, 1, recv.doneCalls)
+
+		assert.Equal(t, errComplete, r.BeginArgument(true /* last */))
+		assert.Equal(t, 1, recv.doneCalls, "the call is finished once")
+	})
+
+	t.Run("read without an argument", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello", recv)
+		_, err := r.Read(make([]byte, 1))
+		assert.Equal(t, errNotReadingArgument, err)
+		assert.Equal(t, 1, recv.doneCalls)
+	})
+
+	t.Run("close without an argument", func(t *testing.T) {
+		recv := &countingReceiver{}
+		r := newCountingReader(t, "hello", recv)
+		assert.Equal(t, errNotReadingArgument, r.Close())
+		assert.Equal(t, 1, recv.doneCalls)
+	})
+}

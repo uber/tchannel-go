@@ -157,7 +157,7 @@ func getRetryOptions(ctx context.Context) *RetryOptions {
 
 // HasRetries will return true if there are more retries left.
 func (rs *RequestState) HasRetries(err error) bool {
-	if rs == nil {
+	if rs == nil || rs.retryOpts == nil {
 		return false
 	}
 	rOpts := rs.retryOpts

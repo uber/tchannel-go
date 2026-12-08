@@ -56,7 +56,18 @@ func callResContinueFrame(t *testing.T, id uint32, more bool) *Frame {
 func TestCallResFramesWithoutExchangeDropped(t *testing.T) {
 	const unknownID = 77
 
-	withCallReqEnv(t, false /* relayed */, nil, func(env *badCallReqEnv) {
+	for _, relayed := range []bool{false, true} {
+		name := "direct"
+		if relayed {
+			// A relay hands the frames of unknown IDs to the outbound exchanges itself.
+			name = "relayed"
+		}
+		t.Run(name, func(t *testing.T) { testCallResFramesWithoutExchangeDropped(t, relayed, unknownID) })
+	}
+}
+
+func testCallResFramesWithoutExchangeDropped(t *testing.T, relayed bool, unknownID uint32) {
+	withCallReqEnv(t, relayed, nil, func(env *badCallReqEnv) {
 		env.send(t, callResFrame(t, unknownID, true /* more */))
 		env.send(t, callResContinueFrame(t, unknownID, true /* more */))
 		env.send(t, callResContinueFrame(t, unknownID, false /* more */))

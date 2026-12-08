@@ -23,6 +23,7 @@ package tchannel
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/uber/tchannel-go/typed"
@@ -143,13 +144,6 @@ func (c *Connection) beginCall(ctx context.Context, serviceName, methodName stri
 		return nil, err
 	}
 
-	// A caller may drop the response without reading or closing it, which would leave the
-	// exchange registered until the connection closes and the span and stats unfinished.
-	// Finish the call when its context ends, unless the response finished it before. The
-	// registration is cheap, and the func only runs if the call is still unfinished then.
-	response.stopCtxWatch = context.AfterFunc(ctx, func() {
-		response.finish(GetContextError(ctx.Err()))
-	})
 	return call, nil
 }
 
@@ -265,7 +259,15 @@ func (call *OutboundCall) RemotePeer() PeerInfo {
 	return call.conn.RemotePeerInfo()
 }
 
-func (call *OutboundCall) doneSending() {}
+// doneSending is called when the last fragment of the request was flushed (or failed to be).
+func (call *OutboundCall) doneSending() {
+	if call.err != nil {
+		// The request was not sent. The writer has released the exchange and reports the error to
+		// the caller, as before: there is no response to wait for or to drop.
+		return
+	}
+	call.response.watchContext(call.response.mex.ctx)
+}
 
 // An OutboundCallResponse is the response to an outbound call
 type OutboundCallResponse struct {
@@ -294,7 +296,11 @@ type OutboundCallResponse struct {
 
 	// stopCtxWatch stops finishing the call when the context ends. It is set before the call
 	// is returned to the caller, so the reader can use it without synchronization.
+	// ctxWatchMu guards stopCtxWatch and ctxWatchDone: the request writer arms the watch
+	// (doneSending) while the response may already be read on another goroutine.
+	ctxWatchMu   sync.Mutex
 	stopCtxWatch func() bool
+	ctxWatchDone bool
 	// finished is set once the call is finished by either the reader or the end of the
 	// context, so the span, stats and exchange are finished exactly once.
 	finished atomic.Bool
@@ -386,10 +392,35 @@ func cloneTags(tags map[string]string) map[string]string {
 // doneReading shuts down the message exchange for this call.
 // For outgoing calls, the last message is reading the call response.
 func (response *OutboundCallResponse) doneReading(unexpected error) {
-	if response.stopCtxWatch != nil {
-		response.stopCtxWatch()
+	response.ctxWatchMu.Lock()
+	response.ctxWatchDone = true
+	stop := response.stopCtxWatch
+	response.ctxWatchMu.Unlock()
+	if stop != nil {
+		stop()
 	}
 	response.finish(unexpected)
+}
+
+// watchContext finishes the call when ctx ends, unless the response finished it before. A caller
+// may drop the response without reading or closing it, which would leave the exchange registered
+// until the connection closes and the span and stats unfinished.
+//
+// It is armed once the request was sent, not in beginCall: until then the caller still uses the
+// call (e.g. to inject the span into the request headers), and a call whose request failed is
+// reported by the writer to its caller, which may retry; finishing it later with the context
+// error would record a second, bogus latency for the attempt. The registration is cheap, and the
+// func only runs if the call is still unfinished then.
+func (response *OutboundCallResponse) watchContext(ctx context.Context) {
+	response.ctxWatchMu.Lock()
+	defer response.ctxWatchMu.Unlock()
+	if response.ctxWatchDone {
+		// The response is already done (e.g. an early error from the peer).
+		return
+	}
+	response.stopCtxWatch = context.AfterFunc(ctx, func() {
+		response.finish(GetContextError(ctx.Err()))
+	})
 }
 
 // finish finishes the call: its span, stats and exchange. It runs once, either when the reader is
