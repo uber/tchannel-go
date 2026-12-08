@@ -417,9 +417,12 @@ func TestIdleSweepIgnoresConnectionsWithCalls(t *testing.T) {
 		listener.waitForZeroConnections(t, c1)
 
 		// Make sure we have only a connection for client 2, which is active.
-		assert.Equal(t, check.preCloseConns-1, check.ch.IntrospectNumConnections(), "Expect connection only to client 2")
-		state := check.ch.IntrospectState(nil)
-		require.Empty(t, state.InactiveConnections, "Ensure all connections are active")
+		// The peer of client 1 reports zero connections as soon as it saw the close, which can be before
+		// the channel that closed it removed the connection from its state, so wait for that.
+		assert.True(t, testutils.WaitFor(10*time.Second, func() bool {
+			state := check.ch.IntrospectState(nil)
+			return check.ch.IntrospectNumConnections() == check.preCloseConns-1 && len(state.InactiveConnections) == 0
+		}), "Expect connection only to client 2, with all connections active")
 
 		// Unblock the call.
 		close(block)
