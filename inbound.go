@@ -327,7 +327,10 @@ func (c *Connection) dispatchInbound(_ uint32, _ uint32, call *InboundCall, fram
 			LogField{"remotePeer", c.remotePeerInfo},
 			ErrField(err),
 		).Error("Couldn't read method.")
-		c.opts.FramePool.Release(frame)
+		// The initial fragment owns the frame and releases it (once) when it is done. The reader
+		// has done that already if it failed while reading, so release through the fragment, not
+		// the frame, to avoid releasing the frame twice.
+		call.previousFragment.done()
 		return
 	}
 

@@ -249,7 +249,17 @@ func TestRelayBasedSweep(t *testing.T) {
 		// Make a call to the server via relay, which will establish connections:
 		// Client -> Relay -> Server
 		client := ts.NewClient(opts)
-		testutils.AssertEcho(t, client, ts.HostPort(), server.ServiceName())
+
+		// The first call also dials both connections. Use a generous timeout, as
+		// the default echo timeout is too tight on a loaded machine and the
+		// timed out call would still be pending when the idle sweep runs.
+		ctx, cancel := NewContext(testutils.Timeout(5 * time.Second))
+		defer cancel()
+		sentArg2, sentArg3 := testutils.RandBytes(1000), testutils.RandBytes(1000)
+		arg2, arg3, _, err := raw.Call(ctx, client, ts.HostPort(), server.ServiceName(), "echo", sentArg2, sentArg3)
+		require.NoError(t, err, "Call via relay failed")
+		assert.Equal(t, sentArg2, arg2, "Arg2 mismatch")
+		assert.Equal(t, sentArg3, arg3, "Arg3 mismatch")
 
 		// The relay skips connections with pending calls, so wait for it to finish the call too.
 		listener.waitForZeroExchanges(t, client, ts.Relay(), server)
@@ -407,9 +417,12 @@ func TestIdleSweepIgnoresConnectionsWithCalls(t *testing.T) {
 		listener.waitForZeroConnections(t, c1)
 
 		// Make sure we have only a connection for client 2, which is active.
-		assert.Equal(t, check.preCloseConns-1, check.ch.IntrospectNumConnections(), "Expect connection only to client 2")
-		state := check.ch.IntrospectState(nil)
-		require.Empty(t, state.InactiveConnections, "Ensure all connections are active")
+		// The peer of client 1 reports zero connections as soon as it saw the close, which can be before
+		// the channel that closed it removed the connection from its state, so wait for that.
+		assert.True(t, testutils.WaitFor(10*time.Second, func() bool {
+			state := check.ch.IntrospectState(nil)
+			return check.ch.IntrospectNumConnections() == check.preCloseConns-1 && len(state.InactiveConnections) == 0
+		}), "Expect connection only to client 2, with all connections active")
 
 		// Unblock the call.
 		close(block)

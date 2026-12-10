@@ -277,6 +277,10 @@ func (r *Relayer) Relay(f *Frame) (shouldRelease bool, _ error) {
 			// This ID may be owned by an outgoing call, so check the outbound
 			// message exchange, and if it succeeds, then the frame has been
 			// handled successfully.
+			if r.conn.dropFrameWithoutOutboundExchange(f) {
+				// A late frame of a call that was abandoned or timed out.
+				return _relayShouldRelease, nil
+			}
 			if err := r.conn.outbound.forwardPeerFrame(f); err == nil {
 				return _relayNoRelease, nil
 			}
