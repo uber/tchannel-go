@@ -23,6 +23,7 @@ package tchannel
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/ioutil"
 
@@ -105,7 +106,21 @@ func (r ArgReadHelper) ReadJSON(data interface{}) error {
 		}
 
 		d := json.NewDecoder(reader)
-		return d.Decode(data)
+		if err := d.Decode(data); err != nil {
+			return err
+		}
+
+		// Decode may read past the JSON value into its own buffer. Use the
+		// same decoder to consume trailing whitespace and require EOF, so
+		// neither buffered data nor an unread trailing newline is missed.
+		var extra json.RawMessage
+		if err := d.Decode(&extra); err != io.EOF {
+			if err != nil {
+				return err
+			}
+			return errors.New("unexpected JSON value after argument")
+		}
+		return nil
 	})
 }
 
